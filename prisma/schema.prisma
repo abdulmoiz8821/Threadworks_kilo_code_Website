@@ -1,0 +1,420 @@
+// ThreadWorks — relational data model
+// Mirrors the planned PostgreSQL schema: explicit ownership, versioned
+// measurements, order snapshots, hashed share tokens, full audit trail.
+//
+// NOTE: status/role/type columns are String because SQLite (Prisma) does not
+// support native enums. Allowed values are enforced with Zod schemas in
+// src/lib/validation.ts and checked in every API route + query helper.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- users & auth ----------
+// role: CUSTOMER | TAILOR | ADMIN
+// status: ACTIVE | SUSPENDED
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  phone        String?
+  passwordHash String
+  fullName     String
+  role         String   @default("CUSTOMER")
+  city         String?
+  status       String   @default("ACTIVE")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  sessions          Session[]
+  passwordResets    PasswordResetToken[]
+  measurementSets   MeasurementSet[]
+  measurementShares MeasurementShare[]   @relation("ShareOwner")
+  bookingRequests   BookingRequest[]     @relation("RequestingCustomer")
+  orders            Order[]              @relation("OrderingCustomer")
+  notifications     Notification[]
+  reviews           Review[]
+  customerRecords   Customer[]
+  adminActions      AdminAction[]        @relation("AdminActor")
+  reportsFiled      Report[]             @relation("Reporter")
+  reportsAgainst    Report[]             @relation("ReportedUser")
+  statusHistory     OrderStatusHistory[]
+
+  tailorProfile TailorProfile?
+}
+
+model Session {
+  id        String   @id @default(uuid())
+  tokenHash String   @unique
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  tokenHash String    @unique
+  userId    String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ---------- tailor listings ----------
+// status: PENDING | APPROVED | REJECTED | SUSPENDED
+
+model TailorProfile {
+  id              String    @id @default(uuid())
+  userId          String    @unique
+  shopName        String
+  slug            String    @unique
+  tagline         String?
+  description     String?
+  addressLine     String?
+  area            String?
+  city            String?
+  latitude        Float?
+  longitude       Float?
+  phone           String?
+  coverImage      String?
+  status          String    @default("PENDING")
+  rejectionReason String?
+  approvedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  services           TailorService[]
+  photos             TailorPhoto[]
+  customers          Customer[]
+  bookingRequests    BookingRequest[]
+  orders             Order[]
+  reviews            Review[]
+  measurementShares  MeasurementShare[]
+  notificationsAbout Notification[]    @relation("TailorAbout")
+
+  @@index([status, city])
+}
+
+model TailorService {
+  id              String   @id @default(uuid())
+  tailorProfileId String
+  garment         String // Garment values, see constants.ts
+  name            String
+  description     String?
+  priceFrom       Float?
+  priceTo         Float?
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+
+  tailorProfile   TailorProfile    @relation(fields: [tailorProfileId], references: [id], onDelete: Cascade)
+  bookingRequests BookingRequest[]
+
+  @@index([tailorProfileId])
+}
+
+model TailorPhoto {
+  id              String   @id @default(uuid())
+  tailorProfileId String
+  url             String
+  caption         String?
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+
+  tailorProfile TailorProfile @relation(fields: [tailorProfileId], references: [id], onDelete: Cascade)
+
+  @@index([tailorProfileId])
+}
+
+// ---------- measurements (customer-owned, versioned) ----------
+// unit: INCHES | CENTIMETERS
+// Each row is one VERSION of a measurement set. Rows sharing a groupId form a
+// version chain; the highest `version` is the current one.
+
+model MeasurementSet {
+  id             String   @id @default(uuid())
+  groupId        String
+  ownerId        String
+  name           String
+  garmentType    String // Garment values
+  unit           String   @default("INCHES")
+  version        Int      @default(1)
+  fitPreferences String?
+  notes          String?
+  isArchived     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  owner     User                       @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  values    MeasurementValue[]
+  shares    MeasurementShare[]
+  snapshots OrderMeasurementSnapshot[]
+
+  @@unique([groupId, version])
+  @@index([ownerId])
+}
+
+model MeasurementValue {
+  id    String @id @default(uuid())
+  setId String
+  field String
+  label String
+  value Float
+
+  set MeasurementSet @relation(fields: [setId], references: [id], onDelete: Cascade)
+
+  @@index([setId])
+}
+
+// ---------- secure measurement sharing ----------
+
+model MeasurementShare {
+  id              String    @id @default(uuid())
+  setId           String
+  ownerId         String
+  tailorProfileId String? // null = open link, any authenticated tailor may redeem
+  tokenHash       String    @unique
+  scope           String    @default("VIEW")
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  firstUsedAt     DateTime?
+  importedAt      DateTime?
+  createdAt       DateTime  @default(now())
+
+  set           MeasurementSet @relation(fields: [setId], references: [id], onDelete: Cascade)
+  owner         User           @relation("ShareOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  tailorProfile TailorProfile? @relation(fields: [tailorProfileId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId])
+  @@index([tailorProfileId])
+}
+
+// ---------- tailor-side customer records ----------
+// source: MANUAL | IMPORTED | PLATFORM
+
+model Customer {
+  id              String   @id @default(uuid())
+  tailorProfileId String
+  userId          String? // linked when the customer registers on the platform
+  name            String
+  phone           String?
+  email           String?
+  city            String?
+  notes           String?
+  source          String   @default("MANUAL")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  tailorProfile TailorProfile         @relation(fields: [tailorProfileId], references: [id], onDelete: Cascade)
+  user          User?                 @relation(fields: [userId], references: [id], onDelete: SetNull)
+  measurements  CustomerMeasurement[]
+  orders        Order[]
+
+  @@index([tailorProfileId])
+}
+
+// Tailor-owned working measurement records (taken in person or imported).
+// A working copy only — the customer keeps ownership of the master profile.
+model CustomerMeasurement {
+  id                  String   @id @default(uuid())
+  customerId          String
+  name                String
+  garmentType         String
+  unit                String   @default("INCHES")
+  valuesJson          String // JSON array [{field,label,value}]
+  notes               String?
+  source              String   @default("MANUAL")
+  importedFromShareId String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId])
+}
+
+// ---------- booking requests ----------
+// status: PENDING | ACCEPTED | DECLINED | CANCELLED
+
+model BookingRequest {
+  id              String    @id @default(uuid())
+  customerId      String
+  tailorProfileId String
+  serviceId       String?
+  garmentType     String
+  message         String?
+  preferredDate   DateTime?
+  status          String    @default("PENDING")
+  responseNote    String?
+  respondedAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  customer      User           @relation("RequestingCustomer", fields: [customerId], references: [id], onDelete: Cascade)
+  tailorProfile TailorProfile  @relation(fields: [tailorProfileId], references: [id], onDelete: Cascade)
+  service       TailorService? @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  order         Order?
+
+  @@index([customerId])
+  @@index([tailorProfileId, status])
+}
+
+// ---------- orders ----------
+// status: IN_PROGRESS | READY | COMPLETED | CANCELLED
+// deliveryMethod: PICKUP | DELIVERY
+
+model Order {
+  id               String   @id @default(uuid())
+  orderNumber      String   @unique
+  tailorProfileId  String
+  customerId       String? // platform account (null for walk-in orders)
+  customerRecordId String? // tailor-side customer record, when known
+  bookingRequestId String?  @unique
+  status           String   @default("IN_PROGRESS")
+  dueDate          DateTime?
+  deliveryMethod   String   @default("PICKUP")
+  deliveryAddress  String?
+  notes            String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  tailorProfile  TailorProfile             @relation(fields: [tailorProfileId], references: [id], onDelete: Cascade)
+  customer       User?                     @relation("OrderingCustomer", fields: [customerId], references: [id], onDelete: Cascade)
+  customerRecord Customer?                 @relation(fields: [customerRecordId], references: [id], onDelete: SetNull)
+  bookingRequest BookingRequest?           @relation(fields: [bookingRequestId], references: [id], onDelete: SetNull)
+  items          OrderItem[]
+  statusHistory  OrderStatusHistory[]
+  snapshot       OrderMeasurementSnapshot?
+  reviews        Review[]
+
+  @@index([tailorProfileId, status])
+  @@index([customerId, status])
+}
+
+model OrderItem {
+  id          String  @id @default(uuid())
+  orderId     String
+  description String
+  garmentType String?
+  price       Float
+  quantity    Int     @default(1)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+}
+
+model OrderStatusHistory {
+  id          String      @id @default(uuid())
+  orderId     String
+  fromStatus  String?
+  toStatus    String
+  note        String?
+  changedById String?
+  createdAt   DateTime    @default(now())
+
+  order     Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  changedBy User? @relation(fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+}
+
+// Frozen copy of the measurement version used when the order was created.
+
+model OrderMeasurementSnapshot {
+  id         String   @id @default(uuid())
+  orderId    String   @unique
+  setId      String?
+  groupName  String
+  version    Int?
+  unit       String
+  valuesJson String
+  createdAt  DateTime @default(now())
+
+  order Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  set   MeasurementSet? @relation(fields: [setId], references: [id], onDelete: SetNull)
+}
+
+// ---------- reviews ----------
+// status: VISIBLE | HIDDEN
+
+model Review {
+  id              String   @id @default(uuid())
+  tailorProfileId String
+  customerId      String
+  orderId         String   @unique
+  rating          Int
+  comment         String?
+  status          String   @default("VISIBLE")
+  createdAt       DateTime @default(now())
+
+  tailorProfile TailorProfile @relation(fields: [tailorProfileId], references: [id], onDelete: Cascade)
+  customer      User          @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  order         Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  reports       Report[]
+
+  @@index([tailorProfileId, status])
+}
+
+// ---------- notifications ----------
+
+model Notification {
+  id            String    @id @default(uuid())
+  userId        String
+  tailorAboutId String? // tailor-facing notification about a specific shop
+  type          String
+  title         String
+  body          String
+  link          String?
+  readAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tailorAbout TailorProfile? @relation("TailorAbout", fields: [tailorAboutId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+}
+
+// ---------- admin ----------
+
+model AdminAction {
+  id         String   @id @default(uuid())
+  adminId    String
+  action     String
+  targetType String
+  targetId   String
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  admin User @relation("AdminActor", fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([createdAt])
+}
+
+// status: OPEN | RESOLVED | DISMISSED
+
+model Report {
+  id             String    @id @default(uuid())
+  reporterId     String?
+  reviewId       String?
+  reportedUserId String?
+  reason         String
+  details        String?
+  status         String    @default("OPEN")
+  resolutionNote String?
+  createdAt      DateTime  @default(now())
+  resolvedAt     DateTime?
+
+  reporter     User?   @relation("Reporter", fields: [reporterId], references: [id], onDelete: SetNull)
+  review       Review? @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  reportedUser User?   @relation("ReportedUser", fields: [reportedUserId], references: [id], onDelete: SetNull)
+
+  @@index([status])
+}
